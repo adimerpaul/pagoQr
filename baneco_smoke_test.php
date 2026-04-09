@@ -14,6 +14,8 @@ $singleUse = true;
 $modifyAmount = false;
 $branchCode = 'E0001';
 $outputImagePath = __DIR__ . DIRECTORY_SEPARATOR . 'pago.png';
+$pollIntervalSeconds = 2;
+$maxPollAttempts = 9000;
 
 function banecoGet(string $baseUrl, string $path, array $query = []): string
 {
@@ -124,6 +126,40 @@ function banecoPostAuth(string $baseUrl, string $path, array $body, string $toke
     return $decoded;
 }
 
+function banecoGetAuth(string $baseUrl, string $path, string $token): array
+{
+    $url = rtrim($baseUrl, '/') . $path;
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $token,
+        ],
+        CURLOPT_TIMEOUT => 30,
+    ]);
+
+    $response = curl_exec($ch);
+    if ($response === false) {
+        $error = curl_error($ch);
+        curl_close($ch);
+        throw new RuntimeException("Error GET cURL: $error");
+    }
+
+    $statusCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($statusCode < 200 || $statusCode >= 300) {
+        throw new RuntimeException("GET HTTP $statusCode: $response");
+    }
+
+    $decoded = json_decode($response, true);
+    if (!is_array($decoded)) {
+        throw new RuntimeException("Respuesta JSON inválida: $response");
+    }
+
+    return $decoded;
+}
+
 try {
     echo "== Prueba 1: Encriptación ==\n";
     $cipherText = banecoGet($baseUrl, '/api/authentication/encrypt', [
@@ -224,6 +260,48 @@ try {
     }
 
     echo "Imagen QR guardada en: $outputImagePath\n\n";
+
+    echo "== Prueba 5: Verificación de pago (7.4 statusQR) ==\n";
+    $isPaid = false;
+
+    for ($attempt = 1; $attempt <= $maxPollAttempts; $attempt++) {
+        $status = banecoGetAuth($baseUrl, '/api/qrsimple/v2/statusQR/' . rawurlencode($qrId), $token);
+        $statusResponseCode = $status['responseCode'] ?? null;
+        $statusMessage = (string)($status['message'] ?? '');
+        $statusQrCode = (int)($status['statusQrCode'] ?? $status['statusQRCode'] ?? -1);
+
+        if ($statusResponseCode !== 0) {
+            throw new RuntimeException("Fallo statusQR: $statusMessage");
+        }
+
+        echo "[Intento $attempt/$maxPollAttempts] statusQrCode: $statusQrCode\n";
+
+        if ($statusQrCode === 1) {
+            $isPaid = true;
+            $payment = $status['payment'] ?? [];
+            if (is_array($payment) && isset($payment[0]) && is_array($payment[0])) {
+                $paymentDate = (string)($payment[0]['paymentDate'] ?? '');
+                $paymentTime = (string)($payment[0]['paymentTime'] ?? '');
+                $paymentAmount = (string)($payment[0]['amount'] ?? '');
+                echo "PAGO CONFIRMADO: amount=$paymentAmount date=$paymentDate time=$paymentTime\n";
+            } else {
+                echo "PAGO CONFIRMADO.\n";
+            }
+            break;
+        }
+
+        if ($statusQrCode === 9) {
+            throw new RuntimeException('El QR fue anulado (statusQrCode=9).');
+        }
+
+        sleep($pollIntervalSeconds);
+    }
+
+    if (!$isPaid) {
+        throw new RuntimeException('No se confirmó el pago dentro del tiempo de espera.');
+    }
+
+    echo "\n";
     echo "Resultado final: smoke test completado.\n";
 } catch (Throwable $e) {
     fwrite(STDERR, "ERROR: " . $e->getMessage() . PHP_EOL);
